@@ -62,7 +62,11 @@ import android.widget.Button
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.example.carparkingsmart.api.ApiService
+
 import com.google.android.material.bottomsheet.BottomSheetDialog
+import java.io.File
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.util.MapTileIndex
 
 
 
@@ -441,10 +445,13 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Cấu hình OSMDroid
-        // THỨ TỰ QUAN TRỌNG: load() tự đặt lại User-Agent = tên gói ứng dụng, nên phải đặt User-Agent SAU load().
-        Configuration.getInstance().load(this, getPreferences(MODE_PRIVATE))
-        Configuration.getInstance().userAgentValue = MapTiles.USER_AGENT
+        val osmConfig = Configuration.getInstance()
+        osmConfig.load(this, getPreferences(MODE_PRIVATE))
+        osmConfig.userAgentValue = MapTiles.USER_AGENT
+        osmConfig.osmdroidBasePath = File(cacheDir, "osmdroid")
+        osmConfig.osmdroidTileCache = File(osmConfig.osmdroidBasePath, "tiles")
+        purgeOldTileCacheOnce()
+
         purgeOldTileCacheOnce()
 
         setContentView(R.layout.activity_main)
@@ -758,23 +765,16 @@ class MainActivity : AppCompatActivity() {
         map.mapOrientation = -bearing
     }
 
-    // Tính route chi tiết với các bước chỉ đường
     private fun calculateDetailedRoute(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double) {
         showLoadingDialog("Đang tính toán lộ trình...")
 
         Thread {
             try {
-                // Sử dụng API OSRM với steps=true để lấy chi tiết từng bước
-                val urlString = "https://routing.openstreetmap.de/routed-car/route/v1/driving/" +
-                        "$fromLon,$fromLat;$toLon,$toLat?overview=full&geometries=polyline&steps=true"
+                val (responseCode, json) = fetchOsrmRoute(
+                    "$fromLon,$fromLat;$toLon,$toLat?overview=full&geometries=polyline&steps=true"
+                )
 
-                val conn = URL(urlString).openConnection() as HttpURLConnection
-                conn.connectTimeout = 20000
-                conn.readTimeout = 20000
-                conn.requestMethod = "GET"
-
-                if (conn.responseCode == 200) {
-                    val json = conn.inputStream.bufferedReader().readText()
+                if (responseCode == 200 && json != null) {
                     val result = JSONObject(json)
 
                     if (result.getString("code") == "Ok") {
@@ -785,8 +785,6 @@ class MainActivity : AppCompatActivity() {
                             val totalDistance = route.getDouble("distance")
                             val totalDuration = route.getDouble("duration")
 
-
-                            // Parse các bước chỉ đường
                             val legs = route.getJSONArray("legs")
                             val stepsList = mutableListOf<DirectionStep>()
 
@@ -798,12 +796,21 @@ class MainActivity : AppCompatActivity() {
                                     val step = steps.getJSONObject(j)
                                     val maneuverObj = step.getJSONObject("maneuver")
 
-                                    val instruction = step.getString("name").takeIf { it.isNotEmpty() }
-                                        ?: maneuverObj.getString("type")
+                                    // Lấy tên đường hoặc mã tuyến (QL1A, ĐT379...), để rỗng nếu không có (KHÔNG lấy "turn")
+                                    val roadName = step.optString("name", "")
+                                        .ifBlank { step.optString("ref", "") }
 
                                     val stepDistance = step.getDouble("distance")
                                     val stepDuration = step.getDouble("duration")
-                                    val maneuverType = maneuverObj.getString("type")
+
+                                    // Ghép cả type + modifier để phân biệt rẽ trái / phải / chếch / quay đầu
+                                    val rawType = maneuverObj.getString("type")
+                                    val modifier = maneuverObj.optString("modifier", "")
+                                    val maneuverType = when {
+                                        rawType in listOf("depart", "arrive", "roundabout", "rotary") -> rawType
+                                        modifier.isNotEmpty() -> "$rawType $modifier"
+                                        else -> rawType
+                                    }
 
                                     val startPoint = maneuverObj.getJSONArray("location")
                                     val stepStartLat = startPoint.getDouble(1)
@@ -818,19 +825,19 @@ class MainActivity : AppCompatActivity() {
 
                                     val tempStep = DirectionStep(
                                         instruction = "",
-                                        distance    = formatDistance(stepDistance),
-                                        duration    = formatDuration(stepDuration),
-                                        maneuver    = maneuverType,
-                                        roadName    = instruction,
-                                        startLat    = stepStartLat,
-                                        startLon    = stepStartLon,
-                                        endLat      = stepEndLat,
-                                        endLon      = stepEndLon,
+                                        distance = formatDistance(stepDistance),
+                                        duration = formatDuration(stepDuration),
+                                        maneuver = maneuverType,
+                                        roadName = roadName,
+                                        startLat = stepStartLat,
+                                        startLon = stepStartLon,
+                                        endLat = stepEndLat,
+                                        endLon = stepEndLon,
                                         bearingDegrees = bearingAfter
                                     )
 
                                     stepsList.add(tempStep.copy(
-                                        instruction = buildStepInstruction(maneuverType, instruction, tempStep)
+                                        instruction = buildStepInstruction(maneuverType, roadName, tempStep)
                                     ))
                                 }
                             }
@@ -839,13 +846,19 @@ class MainActivity : AppCompatActivity() {
                                 dismissLoadingDialog()
                                 directionSteps.clear()
                                 directionSteps.addAll(stepsList)
-
-                                // Vẽ route lên bản đồ
                                 drawRoute(geometry)
 
+                                // Ẩn/thu gọn bảng thông tin trạm để nhìn rõ đường đi
+                                if (currentBookingId == -1) {
+                                    bottomSheetBehavior.state = BottomSheetBehavior.STATE_HIDDEN
+                                } else {
+                                    bottomSheetBehavior.state = BottomSheetBehavior.STATE_COLLAPSED
+                                }
 
+                                // Chạy thẳng dẫn đường thời gian thực + giọng nói (bỏ bảng chi tiết)
                                 startRealTimeNavigation(stepsList)
                             }
+
                         }
                     } else {
                         runOnUiThread {
@@ -856,10 +869,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     runOnUiThread {
                         dismissLoadingDialog()
-                        Toast.makeText(this, "Lỗi server: ${conn.responseCode}", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "Lỗi server: $responseCode", Toast.LENGTH_SHORT).show()
                     }
                 }
-                conn.disconnect()
             } catch (e: Exception) {
                 runOnUiThread {
                     dismissLoadingDialog()
@@ -868,6 +880,8 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
     }
+
+
 
 
 
@@ -1024,9 +1038,22 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().putBoolean("tile_cache_purged_v2", true).apply()
     }
 
+    private val esriTileSource = object : OnlineTileSourceBase(
+        "EsriWorldStreetMap", 0, 19, 256, "",
+        arrayOf("https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/")
+    ) {
+        override fun getTileURLString(pMapTileIndex: Long): String {
+            return baseUrl +
+                    MapTileIndex.getZoom(pMapTileIndex) + "/" +
+                    MapTileIndex.getY(pMapTileIndex) + "/" +
+                    MapTileIndex.getX(pMapTileIndex)
+        }
+    }
+
     private fun setupMap() {
         // 1. Thiết lập nguồn bản đồ và các điều khiển cơ bản
-        map.setTileSource(MapTiles.standard)
+        map.setUseDataConnection(true)
+        map.setTileSource(esriTileSource)
         map.setMultiTouchControls(true)
         map.setBuiltInZoomControls(false) // Tắt nút +/- mặc định để dùng cử chỉ tay
 
@@ -1045,10 +1072,10 @@ class MainActivity : AppCompatActivity() {
         val startPoint = GeoPoint(21.0717, 105.7672)
         map.controller.setCenter(startPoint)
 
-
         // 5. Tùy chọn: Chặn bản đồ bị xoay (giúp người dùng đỡ rối khi tìm đường)
         map.setMapOrientation(0f, false)
     }
+
 
     // Hàm bổ trợ kiểm tra chế độ tối của hệ thống
     private fun isDarkMode(): Boolean {
@@ -2829,7 +2856,8 @@ class MainActivity : AppCompatActivity() {
     private fun updateHudStep(stepIndex: Int, step: DirectionStep, distanceToTurn: Double) {
         tvNavManeuverIcon.text = step.maneuverIcon()
         tvNavInstruction.text  = step.instruction
-        tvNavRoadName.text     = step.roadName
+        tvNavRoadName.text     = step.roadName.ifBlank { "${step.distance} • ${step.duration}" }
+
         if (distanceToTurn > 0) {
             if (distanceToTurn >= 1000) {
                 tvNavDistanceToTurn.text = "%.1f".format(distanceToTurn / 1000)
@@ -2838,12 +2866,18 @@ class MainActivity : AppCompatActivity() {
                 tvNavDistanceToTurn.text = distanceToTurn.toInt().toString()
                 tvNavDistanceUnit.text = "mét"
             }
+        } else {
+            val parts = step.distance.split(" ")
+            tvNavDistanceToTurn.text = parts.getOrNull(0) ?: "0"
+            tvNavDistanceUnit.text = if (parts.getOrNull(1) == "km") "km" else "mét"
         }
+
         try {
             val cardView = navHud.getChildAt(0) as? com.google.android.material.card.MaterialCardView
             cardView?.setCardBackgroundColor(android.graphics.Color.parseColor(step.hudColor()))
         } catch (e: Exception) {}
     }
+
 
     private fun showArrivalAnimation() {
         navArrivalBanner.visibility = View.VISIBLE
@@ -2917,51 +2951,40 @@ class MainActivity : AppCompatActivity() {
     private fun buildStepInstruction(
         maneuverType: String,
         roadName: String,
-        step: DirectionStep          // ← THÊM tham số
+        step: DirectionStep
     ): String {
-        // Nếu có tên đường → dùng tên đường như cũ
-        // Nếu không → dùng hướng la bàn
-        val destination = if (roadName.isNotEmpty()) roadName
-        else step.compassDirection()   // ← thay "đường phía trước"
+        val destination = if (roadName.isNotBlank()) roadName else step.compassDirection()
+        val distSuffix = if (step.distance != "0 m") " (${step.distance})" else ""
 
         return when {
-            maneuverType == "depart"                                          -> "Xuất phát theo $destination"
+            maneuverType == "depart"                                          -> "Xuất phát theo $destination, đi thẳng ${step.distance}"
             maneuverType == "arrive"                                          -> "Đã đến đích"
-            maneuverType.contains("left") && maneuverType.contains("sharp")  -> "Rẽ gấp trái theo $destination"
-            maneuverType.contains("left") && maneuverType.contains("slight") -> "Đi chếch trái theo $destination"
-            maneuverType.contains("left")                                     -> "Rẽ trái theo $destination"
-            maneuverType.contains("right") && maneuverType.contains("sharp") -> "Rẽ gấp phải theo $destination"
-            maneuverType.contains("right") && maneuverType.contains("slight")-> "Đi chếch phải theo $destination"
-            maneuverType.contains("right")                                    -> "Rẽ phải theo $destination"
-            maneuverType.contains("u-turn")                                   -> "Quay đầu xe"
-            maneuverType.contains("roundabout")                               -> "Vào vòng xuyến, ra theo $destination"
-            maneuverType.contains("merge")                                    -> "Nhập làn theo $destination"
-            else                                                              -> "Đi thẳng theo $destination"
+            maneuverType.contains("uturn") || maneuverType.contains("u-turn") -> "Quay đầu xe$distSuffix"
+            maneuverType.contains("left") && maneuverType.contains("sharp")   -> "Rẽ gấp trái vào $destination$distSuffix"
+            maneuverType.contains("left") && maneuverType.contains("slight")  -> "Đi chếch trái vào $destination$distSuffix"
+            maneuverType.contains("left")                                     -> "Rẽ trái vào $destination$distSuffix"
+            maneuverType.contains("right") && maneuverType.contains("sharp")  -> "Rẽ gấp phải vào $destination$distSuffix"
+            maneuverType.contains("right") && maneuverType.contains("slight") -> "Đi chếch phải vào $destination$distSuffix"
+            maneuverType.contains("right")                                    -> "Rẽ phải vào $destination$distSuffix"
+            maneuverType.contains("roundabout") || maneuverType.contains("rotary") -> "Vào vòng xuyến, ra theo $destination$distSuffix"
+            maneuverType.contains("merge")                                    -> "Nhập làn vào $destination$distSuffix"
+            else                                                              -> "Đi thẳng ${step.distance} theo $destination"
         }
     }
+
 
     private fun calculateRoute(fromLat: Double, fromLon: Double, toLat: Double, toLon: Double) {
         Toast.makeText(this, "Đang tính toán đường đi...", Toast.LENGTH_SHORT).show()
 
         Thread {
             try {
-                val urlString = "https://routing.openstreetmap.de/routed-car/route/v1/driving/" +
-                        "$fromLon,$fromLat;$toLon,$toLat?overview=full&geometries=polyline"
-
-                android.util.Log.d("ROUTE", "Calling: $urlString")  // ← thêm log để debug
-
-                val conn = URL(urlString).openConnection() as HttpURLConnection
-                conn.connectTimeout = 20000  // tăng lên 20s
-                conn.readTimeout = 20000
-                conn.requestMethod = "GET"
-
-                val responseCode = conn.responseCode
+                val (responseCode, json) = fetchOsrmRoute(
+                    "$fromLon,$fromLat;$toLon,$toLat?overview=full&geometries=polyline"
+                )
                 android.util.Log.d("ROUTE", "Response: $responseCode")
 
-                if (responseCode == 200) {
-                    val json = conn.inputStream.bufferedReader().readText()
+                if (responseCode == 200 && json != null) {
                     val result = JSONObject(json)
-
                     if (result.getString("code") == "Ok") {
                         val routes = result.getJSONArray("routes")
                         if (routes.length() > 0) {
@@ -2989,7 +3012,6 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, "Lỗi server: $responseCode", Toast.LENGTH_SHORT).show()
                     }
                 }
-                conn.disconnect()
             } catch (e: Exception) {
                 android.util.Log.e("ROUTE", "Error: ${e.message}")
                 runOnUiThread {
@@ -2998,6 +3020,7 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
     }
+
 
     private fun drawRoute(encodedPolyline: String) {
         routeLine?.let { map.overlays.remove(it) }
@@ -3059,7 +3082,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Chọn kiểu bản đồ")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> map.setTileSource(MapTiles.standard)
+                    0 -> map.setTileSource(esriTileSource)
                     1 -> map.setTileSource(TileSourceFactory.USGS_SAT)
                     2 -> map.setTileSource(TileSourceFactory.OPEN_SEAMAP)
                 }
@@ -3068,47 +3091,67 @@ class MainActivity : AppCompatActivity() {
             }
             .show()
     }
+    private fun fetchOsrmRoute(routePath: String): Pair<Int, String?> {
+        val servers = listOf(
+            "https://router.project-osrm.org/route/v1/driving/$routePath",
+            "https://routing.openstreetmap.de/routed-car/route/v1/driving/$routePath"
+        )
+        var lastCode = -1
+        for (urlString in servers) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 12000
+                    readTimeout = 12000
+                    setRequestProperty("User-Agent", "CarParkingSmart/1.0 (truong106204; Android)")
+                    setRequestProperty("Accept", "application/json")
+                }
+                lastCode = conn.responseCode
+                if (lastCode == 200) {
+                    return Pair(200, conn.inputStream.bufferedReader().readText())
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("ROUTE", "Lỗi gọi $urlString: ${e.message}")
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return Pair(lastCode, null)
+    }
+
     private fun updateActualDrivingDistance(parking: ParkingLot) {
         myLocationOverlay?.myLocation?.let { myLoc ->
             Thread {
                 try {
-
-                    val urlString = "https://routing.openstreetmap.de/routed-car/route/v1/driving/" +
-                            "${myLoc.longitude},${myLoc.latitude};${parking.lon},${parking.lat}?overview=false"
-
-                    val url = URL(urlString)
-                    val conn = url.openConnection() as HttpURLConnection
-                    conn.requestMethod = "GET"
-                    conn.connectTimeout = 5000
-
-                    if (conn.responseCode == 200) {
-                        val json = conn.inputStream.bufferedReader().readText()
-                        val root = JSONObject(json)
-                        val routes = root.getJSONArray("routes")
-
+                    val (code, json) = fetchOsrmRoute(
+                        "${myLoc.longitude},${myLoc.latitude};${parking.lon},${parking.lat}?overview=false"
+                    )
+                    if (code == 200 && json != null) {
+                        val routes = JSONObject(json).getJSONArray("routes")
                         if (routes.length() > 0) {
                             val route = routes.getJSONObject(0)
-                            // distance trả về đơn vị MÉT
                             val realDistanceInMeters = route.getDouble("distance")
                             val durationInSeconds = route.getDouble("duration")
 
                             runOnUiThread {
-                                // Cập nhật lại TextView với con số thực tế (ví dụ ~23km)
                                 tvPlaceDistance.text = "${formatDistance(realDistanceInMeters)} (Theo lộ trình lái xe)"
-
-                                // Hiển thị thêm thời gian dự kiến vào phần category hoặc một TextView khác
-                                val timeText = formatDuration(durationInSeconds)
-                                tvPlaceCategory.text = "$timeText"
+                                tvPlaceCategory.text = formatDuration(durationInSeconds)
                             }
+                            return@Thread
                         }
                     }
-                    conn.disconnect()
+                    val chimBay = calculateDistance(myLoc.latitude, myLoc.longitude, parking.lat, parking.lon)
+                    runOnUiThread {
+                        tvPlaceDistance.text = "~${formatDistance(chimBay)} (Ước tính)"
+                    }
                 } catch (e: Exception) {
                     e.printStackTrace()
                 }
             }.start()
         }
     }
+
 
 
     private fun formatDistance(meters: Double): String {
