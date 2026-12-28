@@ -1,19 +1,4 @@
-# Python / Django
-.venv/
-venv/
-__pycache__/
-*.pyc
-db.sqlite3
-staticfiles/
-.env
-# Web
 node_modules/
+__pycache__/
+.env
 dist/
-# Android
-.gradle/
-build/
-local.properties
-*.apk
-# IDE
-.idea/
-.vscode/
